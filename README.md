@@ -143,6 +143,8 @@ Edit [`scripts/setup.sh`](scripts/setup.sh) to add/remove packages. Note that th
   | ----- | ---- |
   | username | user |
   | password | 1 |
+
+- Safe shutdown for bus-powered USB sticks: run `sudo systemctl halt` and wait for the device to stop before unplugging it. Some sticks can reboot after `poweroff` while USB still supplies power; unplugging during shutdown risks filesystem corruption.
  
 - If your device is not based on **UZ801**, modify `/boot/extlinux/extlinux.conf` to use the correct devicetree
   ```shell

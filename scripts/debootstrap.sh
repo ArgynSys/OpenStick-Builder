@@ -77,9 +77,29 @@ cp configs/*.nmconnection ${CHROOT}/etc/NetworkManager/system-connections
 chmod 0600 ${CHROOT}/etc/NetworkManager/system-connections/*
 cp configs/99-custom.conf ${CHROOT}/etc/NetworkManager/conf.d/
 
-# install kernel
-wget -O - https://mirror.postmarketos.org/postmarketos/main/aarch64/linux-postmarketos-qcom-msm8916-6.12.1-r5.apk \
-    | tar xkzf - -C ${CHROOT} --exclude=.PKGINFO --exclude=.SIGN* 2>/dev/null
+# install the pinned postmarketOS kernel and verify it before extraction.
+KERNEL_URL=${KERNEL_URL:-https://mirror.postmarketos.org/postmarketos/v26.06/aarch64/linux-postmarketos-qcom-msm8916-6.12.1-r5.apk}
+KERNEL_SHA256=${KERNEL_SHA256:-0dba1a1da6c271d335ce0790fcc9503e4bff164ea5601e75da6337600174b5c8}
+KERNEL_APK=${KERNEL_APK:-}
+if [ -z "${KERNEL_APK}" ]; then
+    KERNEL_APK="$(pwd)/build/kernel.apk"
+    mkdir -p build
+    wget -q -O "${KERNEL_APK}" "${KERNEL_URL}"
+fi
+printf '%s  %s\n' "${KERNEL_SHA256}" "${KERNEL_APK}" | sha256sum -c -
+tar xkzf "${KERNEL_APK}" -C "${CHROOT}" --exclude=.PKGINFO --exclude=.SIGN* 2>/dev/null
+
+# The package ships empty module indexes; regenerate them for the installed kernel.
+KVER=$(ls "${CHROOT}/lib/modules" | head -n 1)
+if [ -z "${KVER}" ]; then
+    echo "debootstrap: no kernel modules found in ${CHROOT}/lib/modules" >&2
+    exit 1
+fi
+chroot "${CHROOT}" qemu-aarch64-static /sbin/depmod -a "${KVER}"
+if [ ! -s "${CHROOT}/lib/modules/${KVER}/modules.alias" ]; then
+    echo "debootstrap: modules.alias for ${KVER} is empty after depmod" >&2
+    exit 1
+fi
 
 mkdir -p ${CHROOT}/boot/extlinux
 cp configs/extlinux.conf ${CHROOT}/boot/extlinux
