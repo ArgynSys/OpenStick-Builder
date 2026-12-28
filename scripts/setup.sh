@@ -493,11 +493,22 @@ reload_wcn36xx() {
     [ -d /sys/module/wcn36xx ] || return 0
     stop_hostapd
     nmcli connection down wifi-sta 2>/dev/null || true
+    # Never let NetworkManager bring wlan0 up while the module is being
+    # removed: wcn36xx_start() then races wcn36xx_remove() and crashes in
+    # wcn36xx_smd_load_nv (seen on this stick: "Unable to handle kernel paging
+    # request" in NetworkManager, the modprobe stays in D state holding
+    # rtnl_lock and the only way out is a reboot).  Take the device away from
+    # NetworkManager and put the interfaces down first; put it back afterwards -
+    # the modes that need it unmanaged (ap, ap+sta vif) say so themselves.
+    nmcli device set "$UPLINK" managed no 2>/dev/null || true
+    ip link set "$UPLINK" down 2>/dev/null || true
+    [ -d "/sys/class/net/$VIF" ] && ip link set "$VIF" down 2>/dev/null || true
     sleep 1
     timeout 20 modprobe -r wcn36xx 2>/dev/null || true
     sleep 2
     modprobe wcn36xx 2>/dev/null || true
     sleep 4
+    nmcli device set "$UPLINK" managed yes 2>/dev/null || true
 }
 
 # Both AP and station modes need wpa_supplicant: NetworkManager starts it over
@@ -513,6 +524,25 @@ ensure_supplicant() {
         systemctl unmask wpa_supplicant.service >/dev/null 2>&1 || true
         systemctl start wpa_supplicant.service >/dev/null 2>&1 || true
     fi
+}
+
+# The NetworkManager dispatcher, the watchdog timer and a manual command can
+# overlap; whoever is about to restart hostapd or reload the driver takes this
+# lock first and skips its turn when another one is already working.  Every
+# hostapd start closes fd 9 ("9>&-"): hostapd daemonizes and would otherwise
+# inherit the lock and hold it for as long as the AP runs, and the dispatcher
+# would never get the lock again.
+NET_LOCKED=""
+lock_net() {
+    # Already holding it (watchdog/dispatcher -> apply_wifi -> ensure_ap_channel):
+    # opening the file again on fd 9 would release the lock we hold.
+    [ -n "$NET_LOCKED" ] && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "$RUN_DIR"
+    exec 9>"$RUN_DIR/net-ctl.lock"
+    flock -n 9 || return 1
+    NET_LOCKED=1
+    return 0
 }
 
 # hostapd puts its interface into br0 when the AP comes up, but that membership
@@ -569,16 +599,35 @@ pid_alive() {
 # associated wedges the firmware (hal_delete_bss err=16, after which no new vif
 # can be created: EMFILE).
 stop_hostapd() {
+    # Collect the daemon from the pid file and from the process table: if the
+    # pid file is missing or stale (another net-ctl action removed it while this
+    # hostapd was still alive) the daemon would survive, keep the interface in
+    # AP mode and the next hostapd could never start ("Match already configured").
+    PIDS=""
     if pid_alive "$HOSTAPD_PID"; then
-        PID=$(cat "$HOSTAPD_PID")
-        kill -TERM "$PID" 2>/dev/null || true
-        i=0
-        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 20 ]; do
-            sleep 0.5
-            i=$((i + 1))
-        done
-        kill -0 "$PID" 2>/dev/null && echo "Wi-Fi: hostapd (pid $PID) did not exit" >&2
+        PIDS=$(cat "$HOSTAPD_PID" 2>/dev/null || true)
     fi
+    for P in $(pgrep -f "^hostapd .* ${HOSTAPD_CONF}\$" 2>/dev/null || true); do
+        case " $PIDS " in *" $P "*) ;; *) PIDS="$PIDS $P" ;; esac
+    done
+    for P in $PIDS; do
+        # A reused pid of an unrelated process must not be touched.
+        tr "\000" " " < "/proc/$P/cmdline" 2>/dev/null | grep -q "^hostapd " || continue
+        kill -TERM "$P" 2>/dev/null || true
+    done
+    i=0
+    while [ "$i" -lt 20 ]; do
+        ALIVE=""
+        for P in $PIDS; do
+            kill -0 "$P" 2>/dev/null && ALIVE=1
+        done
+        [ -z "$ALIVE" ] && break
+        sleep 0.5
+        i=$((i + 1))
+    done
+    for P in $PIDS; do
+        kill -0 "$P" 2>/dev/null && echo "Wi-Fi: hostapd (pid $P) did not exit" >&2
+    done
     rm -f "$HOSTAPD_PID"
 }
 
@@ -617,6 +666,18 @@ hw_mode_for_channel() {
     fi
 }
 
+# Wait until hostapd has switched the interface to AP mode (it does that while
+# the interface is still down, which is the only order the driver accepts).
+wait_ap_mode() {
+    i=0
+    while [ "$i" -lt 30 ]; do
+        iw dev "$1" info 2>/dev/null | grep -q 'type AP' && return 0
+        sleep 0.5
+        i=$((i + 1))
+    done
+    return 1
+}
+
 ap_run() {
     AP_IFACE="$1"
     AP_HW="$2"
@@ -640,18 +701,12 @@ rsn_pairwise=CCMP
 HAPEOF
     chmod 0600 "$HOSTAPD_CONF"
     rm -f "$HOSTAPD_PID"
-    if ! hostapd -B -P "$HOSTAPD_PID" -f "$HOSTAPD_LOG" "$HOSTAPD_CONF"; then
+    if ! hostapd -B -P "$HOSTAPD_PID" -f "$HOSTAPD_LOG" "$HOSTAPD_CONF" 9>&-; then
         echo "Wi-Fi: hostapd failed to start (see $HOSTAPD_LOG)" >&2
         return 1
     fi
 
-    i=0
-    while [ "$i" -lt 30 ]; do
-        iw dev "$AP_IFACE" info 2>/dev/null | grep -q 'type AP' && break
-        sleep 0.5
-        i=$((i + 1))
-    done
-    if ! iw dev "$AP_IFACE" info 2>/dev/null | grep -q 'type AP'; then
+    if ! wait_ap_mode "$AP_IFACE"; then
         echo "Wi-Fi: $AP_IFACE did not reach AP mode (see $HOSTAPD_LOG)" >&2
         return 1
     fi
@@ -686,6 +741,72 @@ sta_channel() {
     else
         return 1
     fi
+}
+
+# In ap+sta the AP has to stay on the station's channel: one radio, one channel.
+# ap_run derives the channel when it creates the AP, but the station can come
+# back on another channel afterwards (the home AP picked a new one, the station
+# was reconnected by hand).  hostapd cannot use the channel-switch command on
+# this driver (wcn36xx does not set WIPHY_FLAG_HAS_CHANNEL_SWITCH, so hostapd_cli
+# chan_switch is refused), but rewriting "channel=" in the config and restarting
+# hostapd on the existing vif works: verified on the stick, the AP moved 6 -> 1
+# -> 6 without a driver reload and stayed in the bridge.  If the AP does not
+# come back after the restart, fall back to the full mode re-apply, which is the
+# path the watchdog already uses.
+ensure_ap_channel() {
+    [ "$WIFI_MODE" = "ap+sta" ] || return 0
+    [ -d "/sys/class/net/$VIF" ] || return 0
+    pid_alive "$HOSTAPD_PID" || return 0
+    iw dev "$VIF" info 2>/dev/null | grep -q 'type AP' || return 0
+    STA_CH_INFO=$(sta_channel) || return 0
+    set -- $STA_CH_INFO
+    NEW_HW="$1"
+    NEW_CH="$2"
+    NOW_CH=$(iw dev "$VIF" info 2>/dev/null | awk '/channel/ {print $2; exit}')
+    [ -n "$NOW_CH" ] || NOW_CH=$(sed -n 's/^channel=//p' "$HOSTAPD_CONF" 2>/dev/null | head -n 1)
+    [ "$NEW_CH" = "$NOW_CH" ] && return 0
+    echo "net: the station is on channel $NEW_CH, the AP on $NOW_CH: moving the AP to channel $NEW_CH" >&2
+    if [ -f "$HOSTAPD_CONF" ]; then
+        sed -e "s/^channel=.*/channel=$NEW_CH/" -e "s/^hw_mode=.*/hw_mode=$NEW_HW/" \
+            "$HOSTAPD_CONF" > "$HOSTAPD_CONF.new"
+        chmod 0600 "$HOSTAPD_CONF.new" 2>/dev/null || true
+        mv -f "$HOSTAPD_CONF.new" "$HOSTAPD_CONF"
+    fi
+    stop_hostapd
+    if hostapd -B -P "$HOSTAPD_PID" -f "$HOSTAPD_LOG" "$HOSTAPD_CONF" 9>&- &&
+       wait_ap_mode "$VIF"; then
+        ensure_ap_bridged
+        return 0
+    fi
+    echo "net: the AP did not come back on channel $NEW_CH, re-applying $WIFI_MODE" >&2
+    apply_wifi "$WIFI_MODE"
+}
+
+# Called from the NetworkManager dispatcher script (90-net-ctl-ap) on "up"
+# events, or by hand: net-ctl.sh dispatch br0 up
+dispatch_event() {
+    EVENT_IFACE="$1"
+    EVENT_ACTION="$2"
+    [ "$EVENT_ACTION" = "up" ] || return 0
+    case "$EVENT_IFACE" in
+        "$BR")
+            # NetworkManager re-creates br0 when lan-bridge is activated; the AP
+            # port does not survive that, so the SSID stays up while Wi-Fi
+            # clients silently have no LAN.  One rtnetlink call, no driver
+            # reload - the dispatcher runs right when it happens instead of
+            # waiting up to a minute for the watchdog.
+            if [ "$WIFI_MODE" != "sta" ]; then
+                ensure_ap_bridged
+            fi
+            ;;
+        "$UPLINK")
+            # The station (re)connected; in ap+sta it may now be on another
+            # channel than the AP.
+            lock_net || return 0
+            ensure_ap_channel
+            ;;
+    esac
+    return 0
 }
 
 # Bringing the station up right after a driver reload or after the radio was
@@ -742,6 +863,13 @@ legacy_cleanup() {
 
 apply_wifi() {
     MODE="$1"
+
+    # A manual command must not overlap the watchdog or the dispatcher: both
+    # stop and start hostapd and reload the driver.
+    if ! lock_net; then
+        echo "Wi-Fi: another net-ctl action is running, try again" >&2
+        return 1
+    fi
 
     # Any running AP belongs to hostapd: stop it before the mode changes.
     stop_hostapd
@@ -919,6 +1047,9 @@ watchdog() {
         *) return 0 ;;
     esac
     [ -d "/sys/class/net/$UPLINK" ] || return 0
+    # The dispatcher may be moving the AP or re-applying the mode right now;
+    # skip this tick instead of fighting over hostapd and the driver.
+    lock_net || return 0
 
     AP_IFACE=$UPLINK
     [ "$WIFI_MODE" = "ap+sta" ] && AP_IFACE=$VIF
@@ -946,6 +1077,9 @@ watchdog() {
         if [ "$WIFI_MODE" != "sta" ]; then
             ensure_ap_bridged
         fi
+        # Catch a station channel change that the dispatcher event missed, and
+        # correct a mismatch after a failed manual attempt.
+        ensure_ap_channel
         # Forget the failure history only after an hour of stable work: wiping it
         # on every healthy run (the AP looks fine between wedges - only the log
         # shows the failure) let a firmware that dies every minute be reloaded
@@ -1241,6 +1375,11 @@ case "$1" in
     watchdog)
         watchdog
         ;;
+    dispatch)
+        # NetworkManager dispatcher hook, see 90-net-ctl-ap (not shown in help:
+        # it is an internal entry point, the same for ap/ap+sta and sta).
+        dispatch_event "$2" "$3"
+        ;;
     help|-h|--help)
         print_help
         ;;
@@ -1280,6 +1419,26 @@ cat << 'EOF' > /etc/systemd/system/NetworkManager.service.d/net-ctl-repair.conf
 [Service]
 ExecStartPost=-/bin/sh -c 'sleep 5; [ -f /run/net-ctl/boot-ok ] && timeout 90 /usr/local/bin/net-ctl.sh repair || true'
 EOF
+
+# The same two events are handled instantly by the NetworkManager dispatcher:
+# br0 "up" (lan-bridge was activated, which re-creates the bridge and drops the
+# AP port out of it) re-attaches the AP right away, and wlan0 "up" (the station
+# reconnected, perhaps on another channel) moves the AP to the station channel.
+# The dispatcher unit is D-Bus activated by NetworkManager; the script only
+# forwards the two events to net-ctl.sh, which keeps the logic in one place.
+mkdir -p /etc/NetworkManager/dispatcher.d
+cat << 'EOF' > /etc/NetworkManager/dispatcher.d/90-net-ctl-ap
+#!/bin/sh
+# Written by setup.sh: hand bridge and station "up" events to net-ctl.sh.
+[ "$2" = "up" ] || exit 0
+case "$1" in
+    br0|wlan0) ;;
+    *) exit 0 ;;
+esac
+exec /usr/local/bin/net-ctl.sh dispatch "$1" "$2"
+EOF
+chmod 0755 /etc/NetworkManager/dispatcher.d/90-net-ctl-ap
+systemctl enable NetworkManager-dispatcher.service >/dev/null 2>&1 || true
 
 # The wcn36xx firmware can stop passing frames while hostapd still reports
 # AP-ENABLED: the SSID stays visible but nobody can join, and only the kernel log
