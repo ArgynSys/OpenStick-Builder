@@ -1,6 +1,9 @@
 # OpenStick Image Builder
 Image builder for MSM8916 based 4G modem dongles
 
+> [!TIP]
+> Looking for Debian 13 + mainline **Linux 7.3** (AP+STA, patched ModemManager)? See the [`kernel-7.3`](../../tree/kernel-7.3) branch. More MSM8916 firmware and tools: [awesome-msm8916](https://github.com/ArgynSys/awesome-msm8916).
+
 This builder uses the precompiled [kernel](https://pkgs.postmarketos.org/package/master/postmarketos/aarch64/linux-postmarketos-qcom-msm8916) provided by [postmarketOS](https://postmarketos.org/) for Qualcomm MSM8916 devices.
 
 > [!NOTE]
