@@ -17,6 +17,9 @@ on:
         required: false
         default: 'latest'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -47,7 +50,7 @@ jobs:
         run: sudo sh -e scripts/install_firmware.sh
 
       - name: Build AmneziaWG tools (awg, awg-quick)
-        if: inputs.awg_tools
+        if: inputs.awg_tools != false
         run: |
           case "${AWGT_VERSION}" in
             *[!A-Za-z0-9._-]*) echo "invalid awg_version: ${AWGT_VERSION}" >&2; exit 1 ;;
@@ -77,7 +80,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload AmneziaWG tools deb
-        if: inputs.awg_tools
+        if: inputs.awg_tools != false
         uses: actions/upload-artifact@v4
         with:
           name: amneziawg-deb
@@ -94,3 +97,18 @@ jobs:
           path: |
             out/openstick-full_emmc.bin
             out/openstick-full_emmc.bin.sha256
+
+      - name: Create Release on tag push
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          zip -j openstick-debian-fastboot.zip files/*
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "OpenStick Debian 13 + Linux 7.3 (${GITHUB_REF_NAME})" \
+            --notes "Debian 13 (Trixie) + mainline Linux 7.3.11, patched ModemManager, net-ctl (AP+STA), ssreqd, AmneziaWG + WireGuard, BBR + zram, CLI diagnostics." \
+            openstick-debian-fastboot.zip \
+            out/openstick-full_emmc.bin \
+            out/openstick-full_emmc.bin.sha256 \
+            debs/modemmanager-openstick_*_arm64.deb \
+            debs/amneziawg-tools_*_arm64.deb
