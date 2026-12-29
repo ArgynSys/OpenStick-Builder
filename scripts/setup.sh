@@ -39,17 +39,27 @@ rm -f "/etc/locale.gen"
 apt-get update -qqy
 apt-get upgrade -qqy
 apt-get install -qqy --no-install-recommends \
+    bash-completion \
+    bc \
     ca-certificates \
+    curl \
     dnsmasq-base \
     dropbear \
+    ethtool \
     hostapd \
+    htop \
+    iperf3 \
     iproute2 \
     iptables \
     iw \
+    jq \
     kmod \
     libconfig11 \
     locales \
+    lsof \
+    mobile-broadband-provider-info \
     modemmanager \
+    nano \
     network-manager \
     openssh-sftp-server \
     procps \
@@ -58,8 +68,12 @@ apt-get install -qqy --no-install-recommends \
     sudo \
     systemd-sysv \
     systemd-timesyncd \
+    tcpdump \
     tzdata \
     udev \
+    usbutils \
+    wget \
+    wireguard-tools \
     wpasupplicant
 
 # The image replaces the daemon of the distro modemmanager package with a
@@ -1570,6 +1584,7 @@ systemctl enable rootfs-resize.service
 mkdir -p /etc/sysctl.d
 cat << 'EOF' > /etc/sysctl.d/99-net-ctl.conf
 net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
 EOF
 
 cat << 'EOF' > /etc/sysctl.d/99-zram.conf
@@ -1592,4 +1607,25 @@ EOF
 cat << 'EOF' > /etc/sysctl.d/99-bbr.conf
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
+EOF
+
+# ==============================================================================
+# 9. Prevent accidental shutdown from power button & add shell aliases
+# ==============================================================================
+mkdir -p /etc/systemd/logind.conf.d
+cat << 'EOF' > /etc/systemd/logind.conf.d/99-openstick-powerkey.conf
+[Login]
+HandlePowerKey=ignore
+EOF
+
+cat << 'EOF' >> /etc/bash.bashrc
+
+alias l='ls --color=auto -lah'
+alias ll='ls --color=auto -lh'
+alias la='ls --color=auto -lAh'
+alias ip='ip --color'
+alias bridge='bridge -color'
+alias free='free -h'
+alias df='df -h'
+alias du='du -hs'
 EOF
