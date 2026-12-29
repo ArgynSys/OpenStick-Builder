@@ -50,7 +50,7 @@ jobs:
         run: sudo sh -e scripts/install_firmware.sh
 
       - name: Build AmneziaWG tools (awg, awg-quick)
-        if: inputs.awg_tools != false
+        if: github.event_name != 'workflow_dispatch' || inputs.awg_tools
         run: |
           case "${AWGT_VERSION}" in
             *[!A-Za-z0-9._-]*) echo "invalid awg_version: ${AWGT_VERSION}" >&2; exit 1 ;;
@@ -80,7 +80,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload AmneziaWG tools deb
-        if: inputs.awg_tools != false
+        if: github.event_name != 'workflow_dispatch' || inputs.awg_tools
         uses: actions/upload-artifact@v4
         with:
           name: amneziawg-deb
