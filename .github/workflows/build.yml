@@ -104,12 +104,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           zip -j openstick-debian-fastboot.zip files/*
-          xz -T0 -6 -c out/openstick-full_emmc.bin > out/openstick-full_emmc.bin.xz
+          xz -T0 -6 -c out/openstick-full_emmc.bin > openstick-full_emmc.bin.xz
           gh release create "${GITHUB_REF_NAME}" \
             --title "OpenStick Debian 13 + Linux 7.3 (${GITHUB_REF_NAME})" \
             --notes "Debian 13 (Trixie) + mainline Linux 7.3.11, patched ModemManager, net-ctl (AP+STA), ssreqd, AmneziaWG + WireGuard, BBR + zram, CLI diagnostics." \
             openstick-debian-fastboot.zip \
-            out/openstick-full_emmc.bin.xz \
+            openstick-full_emmc.bin.xz \
             out/openstick-full_emmc.bin.sha256 \
             debs/modemmanager-openstick_*_arm64.deb \
             debs/amneziawg-tools_*_arm64.deb
