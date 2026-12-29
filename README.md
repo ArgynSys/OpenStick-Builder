@@ -1,6 +1,10 @@
 # OpenStick Image Builder
 Image builder for MSM8916 based 4G modem dongles
 
+> [!NOTE]
+> **Branch `kernel-7.3`** tracks [mrrdmr/OpenStick-Builder](https://github.com/mrrdmr/OpenStick-Builder) (Debian + mainline Linux 7.3 from [mrrdmr/linux-msm8916](https://github.com/mrrdmr/linux-msm8916), patched ModemManager, `net-ctl` with AP+STA, ssreqd, optional AmneziaWG). The `main` branch keeps the older LongQT-sea router flavour (Bookworm, USB gadget + dnsproxy). Credit for this branch goes to [RanDoM133 / mrrdmr](https://4pda.to/forum/index.php?showtopic=1060596&view=findpost&p=146565413) and [kinsamanka](https://github.com/kinsamanka/OpenStick-Builder).
+
+
 The kernel, modules and device trees are not built here: they come from the `linux-image` **deb** package of the [linux-MSM8916](https://github.com/mrrdmr/linux-MSM8916/releases) releases. The newest release that ships a kernel deb is used; set `KERNEL_TAG` (e.g. `0.0.7`) in `scripts/debootstrap.sh` to pin one.
 
 ## Build Instructions
